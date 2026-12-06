@@ -30,7 +30,7 @@ Complete toolset for restoring Btrfs snapshots created with btrbk. Three impleme
 - Public repo on GitHub: no real network/host data in code or tests
 
 - `--purge-plan` (purge dry run) in both TUIs; Home/End; column scrolling
-- Daily use: `sudo btrbk_tui` = Rust TUI (symlink in /usr/local/bin)
+- Daily use: `sudo btrbk_tui` = Rust TUI (root-owned copy in /usr/local/bin)
 
 - Snapshots recognised with or without `@` (btrbk timestamp after the last dot); `--config FILE`
 

@@ -2,17 +2,17 @@
 
 ## Running
 ```bash
-sudo btrbk_tui                                         # Rust TUI (symlink in /usr/local/bin)
+sudo btrbk_tui                                         # Rust TUI (root-owned copy in /usr/local/bin)
 sudo ./btrbk_tui.py                                    # CLI
 sudo ./btrbk_tui_pro.py                                # Python TUI Pro
 ```
 
-## Rust build (updates the symlink automatically)
+## Rust build (then install the copy)
 ```bash
 cd btrbk_tui_rust
 cargo check
 cargo build --release
-# symlink: /usr/local/bin/btrbk_tui -> target/release/btrbk_tui
+sudo install -o root -g root -m 755 target/release/btrbk_tui /usr/local/bin/btrbk_tui   # a copy, not a symlink: survives cargo clean
 ```
 
 ## Lint / Checks
