@@ -9,7 +9,7 @@
 - Snapshots of subvolumes no longer in btrbk.conf stay visible (restorable, never purged) when their directory serves a single pool.
 - **Trap**: /proc/self/mountinfo follows a rename. After `home` -> `home.BROKEN.x`, /home shows `/home.BROKEN.x`, so v2.9's root/home check by mount never matched. `subvolume_kind` is now computed before the move, and compares the device too.
 - End-to-end with several volumes: loopback filesystems + a `btrbk` wrapper first in PATH that adds `-c test.conf`.
-- Issues: #1, #2 and #3 closed, #4 open waiting for the reporter.
+- Issues: #1-#4 all closed (#2 as not planned).
 
 ## v2.10 - Hooks after the snapshots change (2026-10-26)
 
