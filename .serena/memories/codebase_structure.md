@@ -1,4 +1,4 @@
-# Codebase Structure - BTRBK TUI v2.10
+# Codebase Structure - BTRBK TUI v2.11
 
 ## Directory Layout
 ```
@@ -6,9 +6,9 @@ btrbk_tui/
 ├── README.md
 ├── btrbk_tui.py                  # simple CLI (~260 lines, verify+rollback+shared config, NO purge)
 ├── btrbk_tui_pro.py              # professional Python TUI (~1040 lines, 1:1 port of Rust)
-├── tests/parsing_test.py         # 16 unittests of the pure Python functions
+├── tests/parsing_test.py         # 23 unittests of the pure Python functions
 ├── btrbk_tui_rust/               # Rust TUI
-│   ├── Cargo.toml               # edition 2024, v2.10.0
+│   ├── Cargo.toml               # edition 2024, v2.11.0
 │   ├── src/main.rs              # ~1850 lines, includes mod tests
 │   └── target/release/btrbk_tui
 ├── btrbk-tui.desktop            # real desktop entry (pkexec /usr/local/bin/btrbk_tui)
@@ -22,9 +22,8 @@ btrbk_tui/
 ## `btrbk_tui.py` (CLI)
 - Shebang: `#!/usr/bin/python`
 - Imports: `json`, `os`, `subprocess`, `sys`, `datetime`, `pathlib`
-- `CONFIG_FILE` + `load_config()`: reads the shared config ~/.config/btrbk_tui/config.json
-- Functions: `load_config`, `get_snapshot_groups`, `format_snapshot_name`, `display_snapshots`, `verify_restore_success`, `restore_snapshot`, `main`
-- `main()`: root check (geteuid) + load_config()
+- Functions: `format_snapshot_name`, `display_snapshots`, `restore_snapshot(manager, snapshot, group)`, `main`; config, volumes and checks come from `btrbk_tui_pro` (`Config`, `SnapshotManager`, `restore_blocker`, `subvolume_kind`)
+- `main()`: root check (geteuid)
 - restore_snapshot: source pre-check, btrfs subvolume show guard, verify + verified rollback, sync before reboot
 
 ## `btrbk_tui_pro.py` (Python TUI, v2.8, 1:1 port of the Rust version)
@@ -37,7 +36,7 @@ btrbk_tui/
 - `print_purge_plan`, `main` (options `--purge-plan`, `--version`, `--help`)
 
 ## `tests/parsing_test.py`
-16 unittests mirroring the Rust tests. It is not called `test_*.py` because `.gitignore` excludes that pattern.
+23 unittests mirroring the Rust tests. It is not called `test_*.py` because `.gitignore` excludes that pattern.
 
 ## `btrbk_tui_rust/src/main.rs` (Rust TUI, v2.8, ~1850 lines)
 - Constants: `BTRBK_CONF`, `VERSION` (from Cargo), `KEY_*`, `STATUS_*` (Duration), `SETTINGS`
@@ -48,6 +47,11 @@ btrbk_tui/
 - Drawing: `put` (clips at the edges, the only place that calls mvaddstr), `put_centered`, `put_separator`, `truncate_str`, `render_output_area`, `get_max_yx`
 - `main`: options `--purge-plan`, `--version`, `--help`; root check; panic hook with endwin; setlocale; set_escdelay(25)
 - `mod tests`: 13 unit tests
+
+## Volumes (v2.11, Rust and Python names match)
+- `btrbk_sources()` -> `parse_btrbk_config` -> `Source`s with `BackupTarget`s; `source_groups` -> `SnapshotGroup { name, subvolume, snapshots_dir, snapshots, targets, label }`, one per column. With `use_btrbk_conf` off: `groups_from_settings` (one pool, target from `parse_ssh_target`)
+- Restore takes paths (`restore_snapshot(source_path, current_subvol)`), purge plans hold full paths
+- `subvolume_location`, `subvolume_kind`, `restore_blocker` replace `mounted_subvolume`; `visible_columns` = horizontal scrolling
 
 ## Restore Logic (identical in Rust/Python/CLI)
 1. pre-check: the source must exist
@@ -67,5 +71,5 @@ Details and rationale: `mem:latest_changes`
 
 ## Shared Config
 - Lookup (`config_candidates`): `~<user behind sudo/pkexec>/.config/btrbk_tui/config.json`, `/root/.config/btrbk_tui/...`, then the same under `btrbk_restore/` (read only). `--config FILE` skips the lookup. Saved as root into the user's home -> chown to the user
-- Fields: btr_pool_dir, snapshots_dir, auto_cleanup, confirm_actions, show_timestamps, theme
+- Fields: btr_pool_dir, snapshots_dir, auto_cleanup, confirm_actions, show_timestamps, theme, use_btrbk_conf (missing from an existing file = false, no file = true)
 - All three versions read it (CLI included since v2.6)

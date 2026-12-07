@@ -16,6 +16,17 @@ This project provides tools to easily restore Btrfs subvolume snapshots created 
 - System reboot with visual indicators
 - Optionally reboot the system after restoration
 
+## ✨ Features v2.11 - Every btrbk Volume in One Screen
+
+- **Volumes come from `btrbk.conf`** ([#3](https://github.com/rylos/btrbk_tui/issues/3)): every `volume`, with its `snapshot_dir`, its subvolumes and its targets, is shown in one screen. The tool asks btrbk itself (`btrbk list config`), so inheritance, `snapshot_name`, includes and per-subvolume options are read exactly as btrbk reads them. With more than one pool the column headers say which one, and the line at the top shows the paths of the selected column
+- **Existing configurations are not touched**: a `config.json` written by an earlier version keeps using its own paths. Turn on *Volumes From btrbk.conf* in Settings to switch. Without a configuration file it is on by default. If btrbk cannot be asked (a rescue system without it) the paths in Settings are used, and the screen says so
+- **Restore follows `snapshot_name` and nested subvolumes**: with `subvolume rootfs` and `snapshot_name root`, restoring `root.20260803` replaces `rootfs`
+- **Purge checks every target of every subvolume**, local ones included. With several targets the one furthest behind decides what is kept. Subvolumes without a target are skipped. `--purge-plan` now prints full paths
+- **Restores that cannot work are refused up front**: snapshots stored inside the subvolume they belong to, or a subvolume that is itself a mount point. See [Layout requirements](#layout-requirements)
+- **Fixed: the strict root and home checks did not run in layouts without `@`**. They looked up what is mounted on `/` and `/home` after the old subvolume had been renamed, when the mount already shows the `.BROKEN` name. They also compare the filesystem now, so a `home` on a data disk is not mistaken for `/home`
+- **Columns scroll sideways** when there are more than fit
+- **23 unit tests per version** (were 16), and restore, purge and cleanup exercised on two throw-away loopback filesystems
+
 ## ✨ Features v2.10 - Post-Change Hooks
 
 - **Hooks after the snapshots change**: after a purge that deleted something,
@@ -199,7 +210,9 @@ cargo build --release
 
 ## Configuration
 
-The tool assumes by default:
+Without a configuration file the volumes, snapshot directories and targets are
+read from `btrbk.conf`, through btrbk itself. When that is turned off, or btrbk is
+not available, these paths are used:
 - **Btrfs Pool**: `/mnt/btr_pool`
 - **Snapshots directory**: `/mnt/btr_pool/btrbk_snapshots`
 
@@ -259,27 +272,28 @@ sudo ./target/release/btrbk_tui
 
 ## Supported Snapshot Structure
 
-Every directory in `snapshots_dir` named `<subvolume>.<timestamp>` is a snapshot,
+Every directory in a snapshot directory named `<subvolume>.<timestamp>` is a snapshot,
 whatever btrbk `timestamp_format` produced it and with or without `@`:
 
 - `@.20260803T1405`, `@home.20260803T1405`, `@games.20260803T140559+0200`
 - `root.20260803T1405`, `home.20260803`, `data.20260803T1405_1`
 - legacy `@home.20260803_140559` names
 
-Snapshots are grouped into one column per subvolume. Restoring one replaces
+Snapshots are grouped into one column per subvolume. Restoring one replaces the
+subvolume btrbk took it from or, when the paths come from Settings,
 `<btr_pool_dir>/<subvolume>`.
 
 ### Layout requirements
 
 Restoring works by swapping subvolumes, so two things must hold:
 
-1. **`btr_pool_dir` is the top level of the btrfs filesystem** (mounted with
+1. **The btrbk `volume` (or `btr_pool_dir`) is the top level of the btrfs filesystem** (mounted with
    `subvolid=5`), where the live subvolumes are direct children:
    ```
-   /mnt/btr_pool/            <- btr_pool_dir, mounted with subvolid=5
+   /mnt/btr_pool/            <- volume in btrbk.conf, mounted with subvolid=5
    ├── @  (or root)          <- mounted on /
    ├── @home  (or home)      <- mounted on /home
-   └── btrbk_snapshots/      <- snapshots_dir
+   └── btrbk_snapshots/      <- snapshot_dir in btrbk.conf
    ```
    Mounting it takes one line in `/etc/fstab`, e.g.
    `UUID=<fs-uuid>  /mnt/btr_pool  btrfs  subvolid=5,noatime  0 0`.
@@ -288,6 +302,21 @@ Restoring works by swapping subvolumes, so two things must hold:
    replacing `/home` would move them away with it. btrbk works the same with
    `snapshot_dir` at the top level, which is also what makes a restore possible.
 
+With several filesystems, each has its top level mounted somewhere and its own
+`volume` section:
+
+```
+snapshot_dir btrbk_snapshots
+
+volume /mnt/pool_system
+  subvolume root
+  subvolume home
+
+volume /mnt/pool_backup
+  subvolume safe
+```
+
+A restore that breaks one of these rules is refused with the reason.
 If `btr_pool_dir` is not the top level, the restore dialog shows it: it warns
 that the subvolume it is about to replace does not exist and would be created.
 
@@ -326,9 +355,9 @@ that the subvolume it is about to replace does not exist and would be created.
 
 #### Smart Purge (P Key):
 - **Analyzes** all snapshots by type (@, @home, @games)
-- **Chain-aware**: queries the backup target and keeps the newest snapshot the target also holds, plus everything newer. That snapshot is the parent for the next incremental send — deleting it forces a full send on the next run
+- **Chain-aware**: queries every backup target of each subvolume and keeps the newest snapshot the target also holds, plus everything newer. That snapshot is the parent for the next incremental send — deleting it forces a full send on the next run
 - **Deletes** only the snapshots older than that parent
-- **Refuses to purge** when the target is unreachable, or when no snapshot is shared with it: without that information there is no safe way to tell what can go
+- **Refuses to purge** when a target is unreachable, or when no snapshot is shared with it: without that information there is no safe way to tell what can go
 - **Confirmation** after the check, stating how many snapshots will go
 - **Dry run**: `sudo btrbk_tui --purge-plan` (or `sudo ./btrbk_tui_pro.py --purge-plan`) lists what would be deleted
 - **Detailed feedback** on how many snapshots were deleted, failed or skipped
@@ -395,16 +424,16 @@ and the first one found is used:
 `sudo` resets `HOME` to `/root`; without rule 1 a file created in your own home
 would be ignored. A file written to your home is left owned by you.
 
-`--config FILE` (or `-c FILE`) skips the lookup and uses `FILE`, for example
-one configuration per btrbk volume:
+`--config FILE` (or `-c FILE`) skips the lookup and uses `FILE`:
 
 ```bash
-sudo btrbk_tui --config /etc/btrbk_tui/backup-volume.json
+sudo btrbk_tui --config /etc/btrbk_tui/other.json
 ```
 
 The Settings screen shows which file is in use.
 
 ### Configurable settings:
+- **use_btrbk_conf**: take volumes, snapshot directories and targets from `btrbk.conf` (default: `true` without a configuration file, `false` when the file does not mention it). Editing one of the two paths below in Settings turns it off
 - **btr_pool_dir**: Btrfs pool directory (default: `/mnt/btr_pool`)
 - **snapshots_dir**: Snapshots directory (default: `/mnt/btr_pool/btrbk_snapshots`)
 - **auto_cleanup**: Auto-cleanup of .BROKEN files (default: `false`)
@@ -420,7 +449,8 @@ The Settings screen shows which file is in use.
   "auto_cleanup": false,
   "confirm_actions": true,
   "show_timestamps": true,
-  "theme": "default"
+  "theme": "default",
+  "use_btrbk_conf": true
 }
 ```
 
@@ -506,7 +536,7 @@ btrbk_tui/
 ### **Linting:**
 - **Python**: [`ruff`](https://docs.astral.sh/ruff/) — `ruff check .`
 - **Rust**: `cargo clippy` — both pass with zero warnings
-- **Tests**: `cargo test` (in `btrbk_tui_rust/`) and `python3 -m unittest discover -s tests -p '*_test.py'` — the same 15 cases on both sides
+- **Tests**: `cargo test` (in `btrbk_tui_rust/`) and `python3 -m unittest discover -s tests -p '*_test.py'` — the same 23 cases on both sides
 
 ### **Testing:**
 - Tested on Arch Linux with KDE Plasma 6

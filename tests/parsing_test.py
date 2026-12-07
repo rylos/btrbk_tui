@@ -10,6 +10,7 @@ This repository is public: hosts, paths and UUIDs below are placeholders.
 """
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -114,21 +115,6 @@ class SnapshotNamesTest(unittest.TestCase):
         self.assertEqual(len(tui.config_candidates(None, Path("/root"))), 2)
         self.assertEqual(tui.config_candidates(None, None)[0], Path("/root/.config/btrbk_tui/config.json"))
 
-    def test_mounted_subvolumes_come_from_mountinfo(self):
-        mountinfo = (
-            "23 1 0:21 /@ / rw,relatime shared:1 - btrfs /dev/nvme0n1p2 rw,subvol=/@\n"
-            "24 23 0:21 /@home /home rw,relatime shared:2 - btrfs /dev/nvme0n1p2 rw,subvol=/@home\n"
-            "25 23 0:21 / /mnt/btr_pool rw,relatime shared:3 - btrfs /dev/nvme0n1p2 rw,subvolid=5\n"
-            "26 23 0:22 / /tmp rw shared:4 - tmpfs tmpfs rw\n"
-            "27 24 0:21 /home /home rw,relatime shared:5 - btrfs /dev/sda1 rw,subvol=/home\n"
-        )
-        self.assertEqual(tui.mounted_subvolume(mountinfo, "/"), "@")
-        # mounted twice: the later mount hides the earlier one
-        self.assertEqual(tui.mounted_subvolume(mountinfo, "/home"), "home")
-        self.assertEqual(tui.mounted_subvolume(mountinfo, "/mnt/btr_pool"), "")
-        self.assertIsNone(tui.mounted_subvolume(mountinfo, "/tmp"))  # noqa: S108 (a mountpoint, not a file)
-        self.assertIsNone(tui.mounted_subvolume(mountinfo, "/var"))
-
     def test_groups_put_root_first_and_newest_on_top(self):
         groups = tui.group_snapshots([
             "@home.20260801T0000", "@games.20260801T0000", "@.20260801T0000",
@@ -157,29 +143,155 @@ class SnapshotNamesTest(unittest.TestCase):
                 self.assertEqual(parsed.isoformat() if parsed else None, expected)
 
 
+MOUNTINFO = """\
+23 1 0:21 /root / rw,relatime shared:1 - btrfs /dev/nvme0n1p2 rw,subvol=/root
+24 23 0:21 /old /home rw,relatime shared:2 - btrfs /dev/nvme0n1p2 rw,subvol=/old
+25 23 0:21 / /mnt/pool rw,relatime shared:3 - btrfs /dev/nvme0n1p2 rw,subvolid=5
+26 23 0:22 / /tmp rw shared:4 - tmpfs tmpfs rw
+27 24 0:21 /home /home rw,relatime shared:5 - btrfs /dev/nvme0n1p2 rw,subvol=/home
+28 23 0:23 / /mnt/my\\040disk rw,relatime shared:6 - btrfs /dev/sda1 rw,subvolid=5
+"""
+
+
+class MountTest(unittest.TestCase):
+    def test_subvolumes_are_located_from_the_top_level(self):
+        def at(path):
+            return tui.subvolume_location(MOUNTINFO, path)
+
+        self.assertEqual(at("/"), ("0:21", "/root"))
+        self.assertEqual(at("/mnt/pool"), ("0:21", "/"))
+        self.assertEqual(at("/mnt/pool/root"), at("/"))
+        # mounted twice: the later mount hides the earlier one
+        self.assertEqual(at("/home"), ("0:21", "/home"))
+        self.assertEqual(at("/mnt/my disk/home"), ("0:23", "/home"))
+        # a name that merely starts like a mountpoint is not below it
+        self.assertEqual(at("/mnt/pool2"), ("0:21", "/root/mnt/pool2"))
+        self.assertIsNone(at("/tmp/x"))  # noqa: S108 (a mountpoint, not a file)
+
+    def test_root_and_home_are_what_is_mounted_there(self):
+        def kind(path):
+            return tui.subvolume_kind(MOUNTINFO, path)
+
+        self.assertEqual(kind("/mnt/pool/root"), "root")
+        self.assertEqual(kind("/mnt/pool/home"), "home")
+        self.assertEqual(kind("/mnt/pool/@"), "root")
+        self.assertEqual(kind("/mnt/pool/@home"), "home")
+        self.assertEqual(kind("/mnt/pool/games"), "other")
+        # same names on another filesystem: neither root nor home
+        for name in ("root", "home", "@", "@home"):
+            self.assertEqual(kind(f"/mnt/my disk/{name}"), "other")
+        # rescue system, / is not btrfs: only the names are left
+        self.assertEqual(tui.subvolume_kind("", "/mnt/pool/@"), "root")
+        self.assertEqual(tui.subvolume_kind("", "/mnt/pool/root"), "other")
+
+    def test_restores_that_cannot_work_are_blocked(self):
+        def blocker(subvolume, snapshots_dir):
+            return tui.restore_blocker(MOUNTINFO, subvolume, snapshots_dir)
+
+        self.assertIsNone(blocker("/mnt/pool/home", "/mnt/pool/snapshots"))
+        self.assertIsNone(blocker("/mnt/pool/home", "/mnt/pool/home.snapshots"))
+        self.assertIn("inside", blocker("/mnt/pool/home", "/mnt/pool/home/.snapshots"))
+        self.assertIn("mount point", blocker("/home", "/snapshots"))
+        self.assertIn("mount point", blocker("/mnt/my disk", "/snapshots"))
+
+
+# output of `btrbk list config --format=raw` (0.32), with the fields that matter
+BTRBK_RAW = r"""
+format="config" source_host='' source_subvolume='/mnt/a/@' snapshot_path='/mnt/a/snaps' snapshot_name='@' target_path='/backup/a' target_type='send-receive' target_rsh='ssh -p 2222 -i '\''/etc/btrbk/my key'\'' backup@nas.example'
+format="config" source_host='' source_subvolume='/mnt/a/rootfs' snapshot_path='/mnt/a/snaps' snapshot_name='root' target_path='/backup/a' target_type='send-receive' target_rsh='ssh nas.example'
+format="config" source_host='' source_subvolume='/mnt/a/rootfs' snapshot_path='/mnt/a/snaps' snapshot_name='root' target_path='/mnt/usb' target_type='raw' target_rsh=''
+format="config" source_host='' source_subvolume='/mnt/b/data/home' snapshot_path='/mnt/b/snaps' snapshot_name='home' target_path='' target_type='' target_rsh=''
+format="config" source_host='other.example' source_subvolume='/mnt/c/x' snapshot_path='/mnt/c/snaps' snapshot_name='x' target_path='' target_type='' target_rsh=''
+"""
+
+
+class BtrbkConfigTest(unittest.TestCase):
+    def test_sources_collect_their_targets(self):
+        self.assertEqual(tui.parse_btrbk_config(BTRBK_RAW), [
+            tui.Source("/mnt/a/@", "/mnt/a/snaps", "@", [
+                tui.BackupTarget("/backup/a",
+                                 ("ssh", "-p", "2222", "-i", "/etc/btrbk/my key", "backup@nas.example"))]),
+            tui.Source("/mnt/a/rootfs", "/mnt/a/snaps", "root", [
+                tui.BackupTarget("/backup/a", ("ssh", "nas.example")),
+                tui.BackupTarget("/mnt/usb", (), "raw")]),
+            tui.Source("/mnt/b/data/home", "/mnt/b/snaps", "home"),
+        ])
+        self.assertEqual(tui.parse_btrbk_config(""), [])
+        # never drop a line silently: it could be a target
+        for malformed in ("source_subvolume='/mnt/a", "something else"):
+            with self.assertRaises(ValueError):
+                tui.parse_btrbk_config(malformed)
+
+    def test_groups_span_volumes(self):
+        groups = tui.source_groups(tui.parse_btrbk_config(BTRBK_RAW), {
+            "/mnt/a/snaps": ["root.20260801", "root.20260802", "@.20260801", "gone.20260801"],
+            "/mnt/b/snaps": ["home.20260801"],
+        })
+        self.assertEqual([(g.name, g.subvolume, g.label, len(g.targets)) for g in groups], [
+            ("@", "/mnt/a/@", "/mnt/a/@", 1),
+            # no longer in btrbk.conf: still restorable, never purged
+            ("gone", "/mnt/a/gone", "/mnt/a/gone", 0),
+            # snapshot_name: the subvolume to replace is not called like its snapshots
+            ("root", "/mnt/a/rootfs", "/mnt/a/rootfs", 2),
+            ("home", "/mnt/b/data/home", "/mnt/b/data/home", 0),
+        ])
+        self.assertEqual(groups[2].snapshots, ["root.20260802", "root.20260801"])
+
+        # a single pool needs no paths to tell its subvolumes apart
+        groups = tui.source_groups(tui.parse_btrbk_config(BTRBK_RAW), {"/mnt/a/snaps": ["@.20260801"]})
+        self.assertEqual([g.label for g in groups], ["@"])
+
+    def test_a_config_without_the_switch_keeps_its_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            self.assertTrue(tui.Config(path).get("use_btrbk_conf"))  # no file yet
+            path.write_text('{"btr_pool_dir": "/data"}')
+            config = tui.Config(path)
+        self.assertEqual((config.get("btr_pool_dir"), config.get("use_btrbk_conf")), ("/data", False))
+        self.assertTrue(config.get("confirm_actions"))  # other missing fields take the defaults
+
+    def test_columns_scroll_when_they_do_not_fit(self):
+        self.assertEqual(tui.visible_columns(0, 3, 80), (0, 3))
+        self.assertEqual(tui.visible_columns(2, 6, 80), (0, 3))
+        self.assertEqual(tui.visible_columns(5, 6, 80), (3, 3))
+        self.assertEqual(tui.visible_columns(1, 2, 10), (1, 1))
+        self.assertEqual(tui.visible_columns(0, 0, 80), (0, 1))
+
+
 class PurgePlanTest(unittest.TestCase):
+    SNAPSHOTS = (("@home.1", "u0"), ("@home.2", "u1"), ("@home.3", "u2"), ("@home.4", "u3"))
+
     def test_keeps_the_parent_and_everything_newer(self):
-        groups = [("@home", [
-            ("@home.1", "u0"),
-            ("@home.2", "u1"),
-            ("@home.3", "u2"),  # newest one on the target: the parent
-            ("@home.4", "u3"),
-        ])]
-        plan = tui.compute_purge_plan(groups, {"u1", "u2"})
+        # @home.3 is the newest one on the target: the parent
+        plan = tui.compute_purge_plan([("@home", self.SNAPSHOTS, [{"u1", "u2"}])])
         self.assertEqual(plan.delete, ["@home.1", "@home.2"])
         self.assertEqual(plan.skipped, [])
 
+    def test_the_target_furthest_behind_decides(self):
+        plan = tui.compute_purge_plan([("@home", self.SNAPSHOTS, [{"u1", "u2"}, {"u1"}])])
+        self.assertEqual(plan.delete, ["@home.1"])
+
+        for targets in (
+            [],                # no target at all
+            [{"u2"}, set()],   # one of them shares nothing
+            [{"u2"}, {"u2"}],  # same filesystem: cannot tell which one holds it
+        ):
+            with self.subTest(targets=targets):
+                plan = tui.compute_purge_plan([("@home", self.SNAPSHOTS, targets)])
+                self.assertEqual((plan.delete, plan.skipped), ([], ["@home"]))
+
     def test_never_touches_a_broken_chain(self):
-        groups = [
-            ("@games", [("@games.1", "u1"), ("@games.2", "u2")]),  # nothing in common
-            ("@home", [("@home.1", None), ("@home.2", None)]),      # uuid unreadable
-            ("@", [("@.1", "u9"), ("@.2", "u4")]),                  # the parent is the oldest
-            ("@log", [("@log.1", "u5")]),                           # a single snapshot
-        ]
-        plan = tui.compute_purge_plan(groups, {"u9"})
+        def groups(target):
+            return [
+                ("@games", [("@games.1", "u1"), ("@games.2", "u2")], [target]),  # nothing in common
+                ("@home", [("@home.1", None), ("@home.2", None)], [target]),      # uuid unreadable
+                ("@", [("@.1", "u9"), ("@.2", "u4")], [target]),                  # the parent is the oldest
+                ("@log", [("@log.1", "u5")], [target]),                           # a single snapshot
+            ]
+        plan = tui.compute_purge_plan(groups({"u9"}))
         self.assertEqual(plan.delete, [])
         self.assertEqual(plan.skipped, ["@games", "@home"])
-        self.assertEqual(tui.compute_purge_plan(groups, set()).delete, [])
+        self.assertEqual(tui.compute_purge_plan(groups(set())).delete, [])
 
 
 class OutputTest(unittest.TestCase):

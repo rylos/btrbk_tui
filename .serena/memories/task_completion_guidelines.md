@@ -6,7 +6,7 @@
 ```bash
 python3 -m py_compile btrbk_tui.py btrbk_tui_pro.py
 ruff check .                                 # rules pinned in .ruff.toml, must be clean
-python3 -m unittest discover -s tests -p '*_test.py'   # 15 tests, mirroring the Rust ones
+python3 -m unittest discover -s tests -p '*_test.py'   # 23 tests, mirroring the Rust ones
 sudo ./btrbk_tui.py
 sudo ./btrbk_tui_pro.py
 ```

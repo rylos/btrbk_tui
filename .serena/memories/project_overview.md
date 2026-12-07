@@ -1,4 +1,4 @@
-# BTRBK TUI v2.10 - Project Overview
+# BTRBK TUI v2.11 - Project Overview
 
 ## Purpose
 Complete toolset for restoring Btrfs snapshots created with btrbk. Three implementations with different interfaces, a shared configuration and feature parity.
@@ -34,8 +34,9 @@ Complete toolset for restoring Btrfs snapshots created with btrbk. Three impleme
 
 - Snapshots recognised with or without `@` (btrbk timestamp after the last dot); `--config FILE`
 
-### Status: All versions ✅ Production v2.10 (2026-10-26)
+### Status: All versions ✅ Production v2.11 (2026-12-07)
+- v2.11: volumes, snapshot dirs and targets from `btrbk list config` (setting `use_btrbk_conf`)
 - v2.10: root-only hooks in `/etc/btrbk_tui/post-change.d/` after purge and `btrbk run` (see `mem:latest_changes`)
 
 ### External documentation
-The author's private Joplin wiki has a dedicated note on this tool (notebook Backup & Storage, id `5e37ad8b6c5542138e3d94ce6903de3c`). Update it when keys, shell options or the restore/purge flow change (then `wiki log` and `wiki brief --write`).
+The author's private wiki (rywiki) has a dedicated note on this tool (notebook Backup & Storage, id `5e37ad8b6c5542138e3d94ce6903de3c`). Update it when keys, shell options or the restore/purge flow change (then `log`).

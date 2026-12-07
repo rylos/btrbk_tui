@@ -1,4 +1,4 @@
-# Suggested Commands - BTRBK TUI v2.10
+# Suggested Commands - BTRBK TUI v2.11
 
 ## Running
 ```bash
@@ -56,7 +56,7 @@ cat ~/.config/btrbk_tui/config.json
 
 ## GitHub release
 ```bash
-V=2.10.0; B=btrbk_tui-$V-x86_64-linux
+V=2.11.0; B=btrbk_tui-$V-x86_64-linux
 cp btrbk_tui_rust/target/release/btrbk_tui $B && strip $B && sha256sum $B > $B.sha256
 # notes: the README's "Features vX.Y" section
 gh release create v$V --target main --title "v$V - ..." --notes-file notes.md $B $B.sha256

@@ -1,6 +1,6 @@
 [package]
 name = "btrbk_tui"
-version = "2.10.0"
+version = "2.11.0"
 edition = "2024"
 license = "MIT"
 

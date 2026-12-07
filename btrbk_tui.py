@@ -4,44 +4,19 @@ import subprocess
 import sys
 from datetime import datetime
 
-# Snapshot naming, timestamps, config lookup and mount detection are shared
-# with the TUI, so that the three versions agree on all of them
+# Configuration, volumes, snapshot naming and restore checks are shared with
+# the TUI, so that the three versions agree on all of them
 from btrbk_tui_pro import (
     VERSION,
     Config,
-    group_snapshots,
-    mounted_subvolume,
+    SnapshotManager,
     parse_btrbk_timestamp,
+    read_mountinfo,
+    restore_blocker,
     split_snapshot_name,
+    subvolume_kind,
 )
 
-# Directories (defaults; overridden by the shared config if present)
-btr_pool_dir = "/mnt/btr_pool"
-snapshots_dir = "/mnt/btr_pool/btrbk_snapshots"
-
-def load_config():
-    """Load btr_pool_dir and snapshots_dir from the config shared with the TUIs.
-
-    Same lookup as the TUIs: under sudo the config of the user who ran sudo,
-    then root's, then the old ~/.config/btrbk_restore path.
-    """
-    global btr_pool_dir, snapshots_dir
-    config = Config()
-    btr_pool_dir = config.get("btr_pool_dir", btr_pool_dir)
-    snapshots_dir = config.get("snapshots_dir", snapshots_dir)
-
-def get_snapshot_groups():
-    """Get snapshots grouped by subvolume, "@" first, newest first."""
-    try:
-        names = [item for item in os.listdir(snapshots_dir)
-                 if os.path.isdir(os.path.join(snapshots_dir, item))]
-    except FileNotFoundError:
-        print(f"Error: Directory {snapshots_dir} not found!")
-        sys.exit(1)
-    except OSError as e:
-        print(f"Error reading snapshots: {e}")
-        sys.exit(1)
-    return group_snapshots(names)
 
 def format_snapshot_name(snapshot):
     """Format snapshot name with timestamp (optional)."""
@@ -61,73 +36,29 @@ def display_snapshots(snapshot_groups):
     snapshot_list = []
     counter = 1
 
-    for prefix, snapshots in snapshot_groups:
-        print(f"\n--- {prefix.upper()} ({len(snapshots)} snapshots) ---")
+    for group in snapshot_groups:
+        # several pools: say which one
+        where = f" in {group.pool}" if group.label != group.name else ""
+        print(f"\n--- {group.name.upper()} ({len(group.snapshots)} snapshots){where} ---")
 
-        for snapshot in snapshots:
+        for snapshot in group.snapshots:
             formatted_name = format_snapshot_name(snapshot)
             print(f"{counter}. {formatted_name}")
-            snapshot_list.append((snapshot, prefix))
+            snapshot_list.append((snapshot, group))
             counter += 1
 
     return snapshot_list
 
-def verify_restore_success(target_path, prefix):
-    """Check the integrity of the restored subvolume (consistent with the TUIs)."""
-    if not os.path.exists(target_path):
-        return False
-
-    # Must be a valid btrfs subvolume
-    if subprocess.run(["btrfs", "subvolume", "show", target_path],
-                      capture_output=True).returncode != 0:
-        return False
-
-    # Root and home are recognised by the name "@"/"@home" or by what is mounted
-    # on / and /home: layouts without "@" call them root, rootfs, home...
-    try:
-        with open("/proc/self/mountinfo") as f:
-            mountinfo = f.read()
-    except OSError:
-        mountinfo = ""
-    is_root = prefix == '@' or mounted_subvolume(mountinfo, "/") == prefix
-    is_home = prefix == '@home' or mounted_subvolume(mountinfo, "/home") == prefix
-
-    if is_root:
-        for d in ["etc", "usr", "var", "bin"]:
-            if not os.path.exists(os.path.join(target_path, d)):
-                return False
-        for f in ["etc/fstab", "etc/passwd"]:
-            if not os.path.isfile(os.path.join(target_path, f)):
-                return False
-    elif is_home:
-        try:
-            if not os.listdir(target_path):
-                return False
-        except OSError:
-            return False
-    else:
-        # Any other type (@games, @work, etc.): readable is enough
-        try:
-            os.listdir(target_path)
-        except OSError:
-            return False
-
-    return True
-
-def restore_snapshot(selected_snapshot, prefix):
+def restore_snapshot(manager, selected_snapshot, group):
     """Restore the selected snapshot with verification and rollback."""
-    source_path = os.path.join(snapshots_dir, selected_snapshot)
-
-    # Determine the target subvolume name (consistent with TUI versions)
-    subvolume_name = prefix  # prefix already includes '@' (@, @home, @games, ...)
-
-    target_path = os.path.join(btr_pool_dir, subvolume_name)
+    source_path = os.path.join(group.snapshots_dir, selected_snapshot)
+    target_path = group.subvolume
     # Generate unique .BROKEN name with timestamp
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     broken_path = f"{target_path}.BROKEN.{timestamp}"
 
     print(f"\nRestoring snapshot: {selected_snapshot}")
-    print(f"Type: {prefix}")
+    print(f"Type: {group.name}")
     print(f"From: {source_path}")
     print(f"To: {target_path}")
 
@@ -135,6 +66,14 @@ def restore_snapshot(selected_snapshot, prefix):
     if not os.path.exists(source_path):
         print(f"❌ Error: source snapshot not found: {source_path}")
         sys.exit(1)
+
+    mountinfo = read_mountinfo()
+    blocker = restore_blocker(mountinfo, os.path.realpath(target_path), os.path.realpath(group.snapshots_dir))
+    if blocker:
+        print(f"❌ Error: {blocker}. Operation cancelled.")
+        sys.exit(1)
+    # Before the move: afterwards / and /home are mounted from the .BROKEN one
+    kind = subvolume_kind(mountinfo, os.path.realpath(target_path))
 
     current_existed = os.path.exists(target_path)
 
@@ -162,8 +101,9 @@ def restore_snapshot(selected_snapshot, prefix):
         sys.exit(1)
 
     # Verify restore success
-    if not verify_restore_success(target_path, prefix):
-        print("❌ Error: integrity check failed. Rolling back...")
+    reason = manager.verify_restore_success(target_path, kind)
+    if reason:
+        print(f"❌ Error: integrity check failed: {reason}. Rolling back...")
         if subprocess.run(["btrfs", "subvolume", "delete", target_path]).returncode != 0:
             print(f"🔥 CRITICAL: cannot remove the failed subvolume! Manual recovery: {broken_path}")
             sys.exit(1)
@@ -178,7 +118,7 @@ def restore_snapshot(selected_snapshot, prefix):
 
     # Ask about removing .BROKEN
     if current_existed and os.path.exists(broken_path):
-        do_remove_broken = input(f"\nDelete the {subvolume_name}.BROKEN snapshot? (y/n): ")
+        do_remove_broken = input(f"\nDelete the {group.name}.BROKEN snapshot? (y/n): ")
         if do_remove_broken.lower() == 'y':
             print(f"Deleting {broken_path}...")
             if subprocess.run(["btrfs", "subvolume", "delete", broken_path]).returncode == 0:
@@ -203,11 +143,11 @@ def main():
     print(f"🔄 BTRBK TUI v{VERSION} - Dynamic CLI Version")
     print("=" * 50)
 
-    # Load the config shared with the TUI versions
-    load_config()
-
-    # Get snapshot groups dynamically
-    snapshot_groups = get_snapshot_groups()
+    # Same configuration and same volumes as the TUI versions
+    manager = SnapshotManager(Config())
+    snapshot_groups = manager.get_snapshots()
+    if manager.notice:
+        print(f"⚠️  {manager.notice}")
 
     # Display snapshots
     snapshot_list = display_snapshots(snapshot_groups)
@@ -226,8 +166,8 @@ def main():
 
     # Validate choice
     if 1 <= choice <= len(snapshot_list):
-        selected_snapshot, prefix = snapshot_list[choice - 1]
-        restore_snapshot(selected_snapshot, prefix)
+        selected_snapshot, group = snapshot_list[choice - 1]
+        restore_snapshot(manager, selected_snapshot, group)
     else:
         print("❌ Invalid choice.")
         sys.exit(1)

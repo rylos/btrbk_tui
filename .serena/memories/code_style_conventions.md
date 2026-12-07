@@ -1,4 +1,4 @@
-# Code Style - BTRBK TUI v2.10
+# Code Style - BTRBK TUI v2.11
 
 ## Python (common)
 - Lint: `ruff` with rules pinned in `.ruff.toml` (E, W, F, I, UP, B, C4, SIM, RET, PL, RUF, S, DTZ, EXE; target py39). Exceptions documented inline (PLW1510, BLE001, S110, DTZ005/DTZ007, PLW0603)

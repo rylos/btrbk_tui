@@ -12,6 +12,7 @@ import os
 import pwd
 import re
 import select
+import shlex
 import signal
 import subprocess
 import sys
@@ -20,9 +21,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "2.10.0"
+VERSION = "2.11.0"
 
-# btrbk configuration, read to discover the backup target
+# btrbk configuration, read to discover the backup target when the paths come
+# from the settings
 BTRBK_CONF = "/etc/btrbk/btrbk.conf"
 # Programs run after the snapshots change (purge, btrbk run), in name order
 # like run-parts. Root-owned on purpose: the tool runs as root, and a hook read
@@ -37,7 +39,11 @@ DEFAULT_CONFIG = {
     "auto_cleanup": False,
     "confirm_actions": True,
     "show_timestamps": True,
-    "theme": "default"
+    "theme": "default",
+    # Take volumes, snapshot directories and targets from btrbk.conf instead of
+    # the two paths above. A configuration file written before this existed
+    # means "no": whoever set the paths keeps them (see Config.load)
+    "use_btrbk_conf": True,
 }
 
 # Settings screen entries, in display order
@@ -47,7 +53,14 @@ SETTINGS = [
     ("Auto Cleanup .BROKEN", "auto_cleanup"),
     ("Confirm Actions", "confirm_actions"),
     ("Show Timestamps", "show_timestamps"),
+    ("Volumes From btrbk.conf", "use_btrbk_conf"),
 ]
+
+# Not used while the volumes come from btrbk.conf; editing one turns that off
+PATH_SETTINGS = ("btr_pool_dir", "snapshots_dir")
+
+# Columns narrower than this cannot show a snapshot name: scroll instead
+MIN_COLUMN_WIDTH = 22
 
 KEY_ESC = 27
 ENTER_KEYS = (curses.KEY_ENTER, 10, 13)
@@ -169,52 +182,185 @@ def invoking_user() -> InvokingUser | None:
     return InvokingUser(uid=uid, gid=entry.pw_gid, home=Path(entry.pw_dir))
 
 
-def mounted_subvolume(mountinfo: str, mountpoint: str) -> str | None:
-    """Subvolume mounted at `mountpoint`, relative to the top level of its filesystem.
+def subvolume_location(mountinfo: str, path: str) -> tuple[str, str] | None:
+    """Which btrfs filesystem `path` is on, and where, seen from its top level.
 
-    Reads the content of /proc/self/mountinfo.
+    Reads the content of /proc/self/mountinfo. The same subvolume reached
+    through two mounts has the same location; two subvolumes with the same name
+    on different filesystems do not. None when `path` is not on btrfs.
     """
-    found = None
+    best = None
     for line in mountinfo.splitlines():
         mount, sep, fs = line.partition(" - ")
         fields = mount.split()
-        # the last mount on a path is the one in effect
-        if sep and fs.split()[:1] == ["btrfs"] and len(fields) > 4 and fields[4] == mountpoint:
-            found = fields[3].lstrip("/")
-    return found
+        if not sep or len(fields) < 5:
+            continue
+        root, mountpoint = (f.replace("\\040", " ") for f in fields[3:5])
+        # the deepest mount holds the path; the last one on a mountpoint is in effect
+        if Path(path).is_relative_to(mountpoint) and (best is None or len(mountpoint) >= len(best[0])):
+            best = (mountpoint, fields[2], root, fs.split()[:1] == ["btrfs"])
+    if best is None or not best[3]:
+        return None
+    mountpoint, device, root, _ = best
+    relative = path[len(mountpoint):].strip("/")
+    return device, f"{root.rstrip('/')}/{relative}".rstrip("/") or "/"
+
+
+def subvolume_kind(mountinfo: str, subvolume: str) -> str:
+    """"root", "home" or "other": how strictly a restore is verified.
+
+    Root and home are what is mounted on / and /home, whatever they are called.
+    The names "@" and "@home" count too, for a restore from a rescue system,
+    but not on a filesystem other than the running root's: there "@" is just
+    somebody's data.
+
+    Must be asked before the subvolume is moved: mountinfo follows the rename.
+    """
+    here = subvolume_location(mountinfo, subvolume)
+    root = subvolume_location(mountinfo, "/")
+    name_counts = root is None or here is None or root[0] == here[0]
+    for kind, name, mountpoint in (("root", "@", "/"), ("home", "@home", "/home")):
+        if name_counts and os.path.basename(subvolume) == name:
+            return kind
+        if here is not None and here == subvolume_location(mountinfo, mountpoint):
+            return kind
+    return "other"
+
+
+def restore_blocker(mountinfo: str, subvolume: str, snapshots_dir: str) -> str | None:
+    """Why `subvolume` cannot be replaced by a swap, or None when it can.
+
+    Both would fail anyway, halfway through and with an obscure error.
+    """
+    if Path(snapshots_dir).is_relative_to(subvolume):
+        return f"its snapshots are stored inside {subvolume} and would be moved away with it"
+    mountpoints = (line.split()[4:5] for line in mountinfo.splitlines())
+    if [subvolume.replace(" ", "\\040")] in mountpoints:
+        return f"{subvolume} is a mount point, use the top level of the filesystem (subvolid=5) as btrbk volume"
+    return None
+
+
+@dataclass(frozen=True)
+class BackupTarget:
+    """A place btrbk sends backups to."""
+
+    path: str
+    rsh: tuple[str, ...] = ()  # ssh command line up to the host; empty for a local target
+    type: str = "send-receive"
+
+
+@dataclass
+class Source:
+    """A subvolume btrbk takes snapshots of."""
+
+    subvolume: str
+    snapshots_dir: str
+    name: str  # what its snapshots are called: not always the name of the subvolume
+    targets: list[BackupTarget] = field(default_factory=list)
+
+
+@dataclass
+class SnapshotGroup:
+    """The snapshots of one subvolume: a column of the main screen."""
+
+    name: str
+    subvolume: str  # what a restore replaces
+    snapshots_dir: str
+    snapshots: list[str]  # newest first
+    targets: list[BackupTarget] = field(default_factory=list)
+    label: str = ""  # the name, or the whole path when there are several pools
+
+    @property
+    def pool(self) -> str:
+        return os.path.dirname(self.subvolume)
+
+
+def parse_btrbk_config(output: str) -> list[Source]:
+    """Sources in the output of `btrbk list config --format=raw`, a line per source and target.
+
+    Sources on other hosts are left out: they cannot be restored from here.
+    Raises ValueError on a malformed line: dropping it could hide a target, and
+    with it the snapshots a purge must keep.
+    """
+    sources: dict[tuple[str, str, str], Source] = {}
+    for line in output.splitlines():
+        fields = {key: value for key, _, value in (word.partition("=") for word in shlex.split(line))}
+        if not fields or fields.get("source_host"):
+            continue
+        key = tuple(fields.get(k, "") for k in ("source_subvolume", "snapshot_path", "snapshot_name"))
+        if not all(key):
+            raise ValueError(f"unexpected btrbk output: {line}")
+        source = sources.setdefault(key, Source(*key))
+        if fields.get("target_path"):
+            source.targets.append(BackupTarget(path=fields["target_path"],
+                                               rsh=tuple(shlex.split(fields.get("target_rsh", ""))),
+                                               type=fields.get("target_type", "")))
+    return list(sources.values())
+
+
+def source_groups(sources: list[Source], listing: dict[str, list[str]]) -> list[SnapshotGroup]:
+    """Snapshots of every source, in the order of btrbk.conf by snapshot directory.
+
+    `listing` holds the content of each snapshot directory. Snapshots of a
+    subvolume no longer in btrbk.conf are kept, next to the others of their
+    directory, as long as it is clear which pool they belong to.
+    """
+    groups = []
+    for directory in dict.fromkeys(s.snapshots_dir for s in sources):
+        here = [s for s in sources if s.snapshots_dir == directory]
+        pools = {os.path.dirname(s.subvolume) for s in here}
+        for name, snapshots in group_snapshots(listing.get(directory, [])):
+            source = next((s for s in here if s.name == name), None)
+            if source:
+                groups.append(SnapshotGroup(name, source.subvolume, directory, snapshots, source.targets))
+            elif len(pools) == 1:
+                groups.append(SnapshotGroup(name, os.path.join(*pools, name), directory, snapshots))
+    several = len({g.pool for g in groups}) > 1
+    for group in groups:
+        group.label = group.subvolume if several else group.name
+    return groups
+
+
+def visible_columns(selected: int, total: int, width: int) -> tuple[int, int]:
+    """First column shown and how many fit, scrolling just enough to show the selected one."""
+    count = max(1, min(total, (width - 4) // MIN_COLUMN_WIDTH))
+    return max(0, selected + 1 - count), count
 
 
 @dataclass
 class PurgePlan:
     """What a purge would delete, computed before touching anything."""
 
-    delete: list[str] = field(default_factory=list)   # snapshot names, oldest first
-    skipped: list[str] = field(default_factory=list)  # subvolumes sharing nothing with the target
+    delete: list[str] = field(default_factory=list)   # snapshot paths, oldest first
+    skipped: list[str] = field(default_factory=list)  # subvolumes sharing nothing with a target
 
 
-def compute_purge_plan(groups, target_uuids: set[str]) -> PurgePlan:
+def compute_purge_plan(groups) -> PurgePlan:
     """Decide what a purge deletes.
 
-    `groups` lists, per subvolume, its snapshots oldest first as (name, uuid),
-    uuid being None when it could not be read.
+    `groups` lists, per subvolume, its snapshots oldest first as (path, uuid),
+    uuid being None when it could not be read, and for each of its backup
+    targets the set of UUIDs found there.
 
-    The newest snapshot the target also holds is the parent for the next
-    incremental send: it survives, together with everything newer. A subvolume
-    with nothing in common with the target is skipped altogether — its chain is
+    The newest snapshot a target also holds is the parent for the next
+    incremental send: it survives, together with everything newer. With several
+    targets the one furthest behind decides. A subvolume with nothing in common
+    with one of them, or without targets, is skipped altogether: its chain is
     already broken, deleting more would only force a bigger full send.
     """
     plan = PurgePlan()
-    for prefix, snapshots in groups:
+    for label, snapshots, targets in groups:
         if len(snapshots) <= 1:
             continue
-        keep_from = None
-        for index, (_, uuid) in enumerate(snapshots):
-            if uuid and uuid in target_uuids:
-                keep_from = index
-        if keep_from is None:
-            plan.skipped.append(prefix)
+        parents = [max((i for i, (_, uuid) in enumerate(snapshots) if uuid and uuid in uuids), default=None)
+                   for uuids in targets]
+        # Two targets on one filesystem list the same UUIDs: no way to tell
+        # which of the two holds what
+        ambiguous = any(uuids in targets[:i] for i, uuids in enumerate(targets))
+        if not parents or None in parents or ambiguous:
+            plan.skipped.append(label)
         else:
-            plan.delete.extend(name for name, _ in snapshots[:keep_from])
+            plan.delete.extend(path for path, _ in snapshots[:min(parents)])
     return plan
 
 
@@ -445,6 +591,7 @@ class Config:
             for key, value in saved_config.items():
                 if key in DEFAULT_CONFIG:  # Only load known keys
                     self.data[key] = value
+            self.data["use_btrbk_conf"] = saved_config.get("use_btrbk_conf", False)
         except Exception:
             # Missing or unreadable: use defaults
             pass
@@ -486,21 +633,84 @@ class PurgeError(Exception):
     """The purge cannot be planned: nothing must be deleted."""
 
 
+class BtrbkError(Exception):
+    """btrbk cannot tell its configuration."""
+
+
+def read_mountinfo() -> str:
+    try:
+        return Path("/proc/self/mountinfo").read_text()
+    except OSError:
+        return ""
+
+
+def list_directories(path: str) -> list[str]:
+    """Names of the directories in `path`. Raises OSError."""
+    return [name for name in os.listdir(path) if os.path.isdir(os.path.join(path, name))]
+
+
+def btrbk_sources() -> list[Source]:
+    """What btrbk takes snapshots of, as btrbk itself understands its configuration.
+
+    Raises BtrbkError when there is no usable answer.
+    """
+    try:
+        # -n (dry run): otherwise it fails on the lockfile while a backup is running
+        result = subprocess.run(["btrbk", "-n", "list", "config", "--format=raw"],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    except OSError as err:
+        raise BtrbkError(f"cannot run btrbk: {err}") from err
+    if result.returncode != 0:
+        raise BtrbkError(last_line(result.stderr) or "btrbk list config failed")
+    try:
+        sources = parse_btrbk_config(result.stdout)
+    except ValueError as err:
+        raise BtrbkError(str(err)) from err
+    if not sources:
+        raise BtrbkError("no local subvolume configured")
+    return sources
+
+
 class SnapshotManager:
     """Manager for snapshot operations."""
 
     def __init__(self, config: Config):
         self.config = config
+        self.notice = ""  # why btrbk.conf is not being followed, when it should be
 
-    def _snapshot_names(self) -> list[str]:
+    def _groups_from_btrbk(self) -> list[SnapshotGroup]:
+        """Raises BtrbkError."""
+        sources = btrbk_sources()
+        listing = {}
+        for directory in {s.snapshots_dir for s in sources}:
+            # a volume that is not mounted right now has nothing to show
+            with contextlib.suppress(OSError):
+                listing[directory] = list_directories(directory)
+        return source_groups(sources, listing)
+
+    def _groups_from_settings(self) -> list[SnapshotGroup]:
+        """Raises OSError."""
+        pool = self.config.get("btr_pool_dir")
         snapshots_dir = self.config.get("snapshots_dir")
-        return [name for name in os.listdir(snapshots_dir)
-                if os.path.isdir(os.path.join(snapshots_dir, name))]
+        # The subvolume to replace is the snapshot prefix, untouched:
+        # "@" -> @, "@home" -> @home, "@root" -> @root (never mistaken for "@")
+        return [SnapshotGroup(name, os.path.join(pool, name), snapshots_dir, snapshots, label=name)
+                for name, snapshots in group_snapshots(list_directories(snapshots_dir))]
 
-    def get_snapshots(self) -> list[tuple[str, list[str]]]:
-        """Get available snapshots grouped by subvolume (dynamically detected)."""
+    def get_snapshots(self) -> list[SnapshotGroup]:
+        """Get available snapshots grouped by subvolume.
+
+        When btrbk cannot tell its configuration (a rescue system without it,
+        for instance) the paths in the settings are used, and `notice` says why.
+        """
+        self.notice = ""
+        if self.config.get("use_btrbk_conf"):
+            try:
+                return self._groups_from_btrbk()
+            except BtrbkError as err:
+                self.notice = f"btrbk.conf not usable ({err}), using the paths in Settings"
         try:
-            return group_snapshots(self._snapshot_names())
+            return self._groups_from_settings()
         except OSError:
             return []
 
@@ -513,27 +723,22 @@ class SnapshotManager:
                 return f"{snapshot} ({dt.strftime('%Y-%m-%d %H:%M:%S')})"
         return snapshot
 
-    def restore_snapshot(self, snapshot: str, subvol_name: str) -> tuple[str, str]:
-        """Replace the subvolume `subvol_name` with a writable snapshot of `snapshot`.
-
-        `subvol_name` is the snapshot prefix as-is ("@", "@home", "@root", ...):
-        deriving it from a type name would map a subvolume called @root onto @.
+    def restore_snapshot(self, source_path: str, current_subvol: str) -> tuple[str, str]:
+        """Replace the subvolume `current_subvol` with a writable snapshot of `source_path`.
 
         Returns (outcome, reason), outcome being one of:
             "success"         - restore completed and verified
             "failed"          - restore failed but rollback succeeded (previous state restored)
             "rollback_failed" - restore failed AND rollback failed (inconsistent state, .BROKEN kept)
         """
-        btr_pool_dir = self.config.get("btr_pool_dir")
-        source_path = os.path.join(self.config.get("snapshots_dir"), snapshot)
-
         # Pre-check: the source snapshot must exist before touching the current subvolume
         if not os.path.exists(source_path):
             return "failed", f"{source_path} no longer exists"
 
-        current_subvol = os.path.join(btr_pool_dir, subvol_name)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        broken_subvol = os.path.join(btr_pool_dir, f"{subvol_name}.BROKEN.{timestamp}")
+        broken_subvol = f"{current_subvol}.BROKEN.{timestamp}"
+        # Before the move: afterwards / and /home are mounted from the .BROKEN one
+        kind = subvolume_kind(read_mountinfo(), os.path.realpath(current_subvol))
 
         current_existed = os.path.exists(current_subvol)
 
@@ -553,7 +758,7 @@ class SnapshotManager:
             try:
                 os.rename(current_subvol, broken_subvol)
             except OSError as err:
-                return "failed", f"cannot move {subvol_name}: {err}"
+                return "failed", f"cannot move {current_subvol}: {err}"
 
         def roll_back(reason: str) -> tuple[str, str]:
             """Put the original subvolume back in place."""
@@ -570,7 +775,7 @@ class SnapshotManager:
             return roll_back(f"snapshot failed: {reason}")
 
         # Verify restore success
-        reason = self._verify_restore_success(current_subvol, subvol_name)
+        reason = self.verify_restore_success(current_subvol, kind)
         if reason:
             # Full rollback: remove the failed subvolume and restore the original
             err = run_command(["btrfs", "subvolume", "delete", current_subvol])
@@ -586,8 +791,11 @@ class SnapshotManager:
 
         return "success", ""
 
-    def _verify_restore_success(self, restored_subvol: str, subvol_name: str) -> str | None:
-        """Verify restored subvolume integrity. Returns None when fine, else the reason."""
+    def verify_restore_success(self, restored_subvol: str, kind: str) -> str | None:
+        """Verify restored subvolume integrity. Returns None when fine, else the reason.
+
+        `kind` comes from subvolume_kind().
+        """
         if not os.path.exists(restored_subvol):
             return "restored subvolume is missing"
 
@@ -595,19 +803,6 @@ class SnapshotManager:
         reason = run_command(["btrfs", "subvolume", "show", restored_subvol])
         if reason:
             return f"restored path is not a subvolume: {reason}"
-
-        # Root and home are recognised by the names "@"/"@home" or by what is
-        # mounted on / and /home: layouts without "@" call them root, rootfs, home...
-        try:
-            mountinfo = Path("/proc/self/mountinfo").read_text()
-        except OSError:
-            mountinfo = ""
-        if subvol_name == "@" or mounted_subvolume(mountinfo, "/") == subvol_name:
-            kind = "root"
-        elif subvol_name == "@home" or mounted_subvolume(mountinfo, "/home") == subvol_name:
-            kind = "home"
-        else:
-            kind = "other"
 
         try:
             if kind == "root":
@@ -628,14 +823,8 @@ class SnapshotManager:
 
         return None
 
-    def get_target_received_uuids(self) -> set[str]:
-        """received_uuid of every subvolume present on the backup target.
-
-        Raises PurgeError when the target is not configured or not reachable.
-        The caller must then refuse to purge: without knowing what the target
-        holds, there is no way to tell which snapshot is still needed as
-        parent for the next incremental send.
-        """
+    def _target_from_conf(self) -> BackupTarget:
+        """The target for the paths in the settings: the first ssh one in btrbk.conf."""
         try:
             conf = Path(BTRBK_CONF).read_text()
         except OSError as err:
@@ -644,23 +833,38 @@ class SnapshotManager:
         if target is None:
             raise PurgeError(f"no ssh target in {BTRBK_CONF}")
 
-        command = ["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes"]
+        rsh = ["ssh"]
         if target.port:
-            command += ["-p", target.port]
+            rsh += ["-p", target.port]
         if target.user:
-            command += ["-l", target.user]
+            rsh += ["-l", target.user]
         if target.identity:
-            command += ["-i", target.identity]
-        quoted_path = target.path.replace("'", "'\\''")
-        command += [target.host, f"sudo btrfs subvolume list -u -R '{quoted_path}'"]
+            rsh += ["-i", target.identity]
+        return BackupTarget(path=target.path, rsh=(*rsh, target.host))
 
+    def get_received_uuids(self, target: BackupTarget) -> set[str]:
+        """received_uuid of every subvolume present on a backup target.
+
+        Raises PurgeError when the target is not reachable. The caller must
+        then refuse to purge: without knowing what the target holds, there is
+        no way to tell which snapshot is still needed as parent for the next
+        incremental send.
+        """
+        if target.type != "send-receive":
+            return set()  # raw images: nothing to compare, the subvolume is skipped
+
+        command = ["btrfs", "subvolume", "list", "-u", "-R", target.path]
+        if target.rsh:
+            command = [target.rsh[0], "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", *target.rsh[1:],
+                       f"sudo btrfs subvolume list -u -R {shlex.quote(target.path)}"]
         try:
             result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
                                     text=True, timeout=60)
         except (subprocess.SubprocessError, OSError) as err:
-            raise PurgeError(f"backup target unreachable: {err}") from err
+            raise PurgeError(f"backup target {target.path} unreachable: {err}") from err
         if result.returncode != 0:
-            raise PurgeError(f"backup target unreachable: {last_line(result.stderr) or 'ssh failed'}")
+            raise PurgeError(f"backup target {target.path} unreachable: "
+                             f"{last_line(result.stderr) or f'{command[0]} failed'}")
 
         return parse_received_uuids(result.stdout)
 
@@ -684,36 +888,53 @@ class SnapshotManager:
         that means hours of transfer. We therefore keep the newest snapshot
         present on the target *and* everything after it.
 
-        Raises PurgeError when the target cannot be queried.
+        Raises PurgeError when a target cannot be queried.
         """
-        target_uuids = self.get_target_received_uuids()
-        snapshots_dir = self.config.get("snapshots_dir")
-        try:
-            names = self._snapshot_names()
-        except OSError as err:
-            raise PurgeError(f"cannot read snapshots directory: {err}") from err
+        if self.config.get("use_btrbk_conf"):
+            try:
+                groups = self._groups_from_btrbk()
+            except BtrbkError as err:
+                raise PurgeError(f"btrbk.conf not usable: {err}") from err
+        else:
+            target = self._target_from_conf()
+            try:
+                groups = self._groups_from_settings()
+            except OSError as err:
+                raise PurgeError(f"cannot read snapshots directory: {err}") from err
+            for group in groups:
+                group.targets = [target]
 
-        groups = [
-            (prefix, [(name, self.get_local_uuid(os.path.join(snapshots_dir, name)))
-                      for name in reversed(snapshots)])  # oldest first
-            for prefix, snapshots in group_snapshots(names)
-        ]
-        return compute_purge_plan(groups, target_uuids)
+        received: dict[BackupTarget, set[str]] = {}
+        candidates = []
+        for group in groups:
+            if len(group.snapshots) <= 1:
+                continue
+            for target in group.targets:
+                if target not in received:
+                    received[target] = self.get_received_uuids(target)
+            paths = [os.path.join(group.snapshots_dir, name) for name in reversed(group.snapshots)]  # oldest first
+            candidates.append((group.label, [(path, self.get_local_uuid(path)) for path in paths],
+                               [received[target] for target in group.targets]))
+        return compute_purge_plan(candidates)
 
     def execute_purge(self, plan: PurgePlan) -> tuple[int, int]:
         """Delete the planned snapshots. Returns (deleted, failed)."""
-        snapshots_dir = self.config.get("snapshots_dir")
-        deleted = sum(
-            run_command(["btrfs", "subvolume", "delete", os.path.join(snapshots_dir, name)]) is None
-            for name in plan.delete
-        )
+        deleted = sum(run_command(["btrfs", "subvolume", "delete", path]) is None for path in plan.delete)
         return deleted, len(plan.delete) - deleted
 
-    def clean_broken_subvolumes(self) -> tuple[int, int]:
-        """Delete every .BROKEN subvolume in the pool. Returns (deleted, failed); raises OSError."""
-        btr_pool_dir = self.config.get("btr_pool_dir")
-        broken = [os.path.join(btr_pool_dir, item) for item in os.listdir(btr_pool_dir)
-                  if ".BROKEN" in item and os.path.isdir(os.path.join(btr_pool_dir, item))]
+    def pool_dirs(self) -> list[str]:
+        """Where restores leave their .BROKEN subvolumes: next to what they replace."""
+        if self.config.get("use_btrbk_conf"):
+            # volumes not mounted right now are left out
+            with contextlib.suppress(BtrbkError):
+                pools = dict.fromkeys(os.path.dirname(s.subvolume) for s in btrbk_sources())
+                return [pool for pool in pools if os.path.isdir(pool)]
+        return [self.config.get("btr_pool_dir")]
+
+    def clean_broken_subvolumes(self, pools: list[str]) -> tuple[int, int]:
+        """Delete every .BROKEN subvolume in the pools. Returns (deleted, failed); raises OSError."""
+        broken = [os.path.join(pool, name) for pool in pools for name in list_directories(pool)
+                  if ".BROKEN" in name]
         deleted = sum(run_command(["btrfs", "subvolume", "delete", path]) is None for path in broken)
         return deleted, len(broken) - deleted
 
@@ -765,9 +986,9 @@ class TUIApp:
         self.reboot_needed = False  # Track if reboot is needed
         # Snapshot cache: avoids rereading the filesystem on every frame.
         # None = cache invalidated (recomputed on the next access).
-        self._snapshot_cache: list[tuple[str, list[str]]] | None = None
+        self._snapshot_cache: list[SnapshotGroup] | None = None
 
-    def get_snapshots_cached(self) -> list[tuple[str, list[str]]]:
+    def get_snapshots_cached(self) -> list[SnapshotGroup]:
         """Return the cached snapshots, recomputing them only if invalidated."""
         if self._snapshot_cache is None:
             self._snapshot_cache = self.snapshot_manager.get_snapshots()
@@ -851,7 +1072,7 @@ class TUIApp:
         the end of a list would be invisible.
         """
         self.selected_col = max(0, min(self.selected_col, len(groups) - 1))
-        rows = len(groups[self.selected_col][1]) if groups else 0
+        rows = len(groups[self.selected_col].snapshots) if groups else 0
         self.selected_row = max(0, min(self.selected_row, rows - 1))
 
     def draw_main_screen(self, stdscr):
@@ -859,28 +1080,42 @@ class TUIApp:
         height, width = stdscr.getmaxyx()
         groups = self.get_snapshots_cached()
 
-        # Show current configuration
-        config_info = f"Pool: {self.config.get('btr_pool_dir')} | Snapshots: {self.config.get('snapshots_dir')}"
-        put(stdscr, 2, 2, config_info, curses.A_DIM)
+        self.clamp_selection(groups)
+        first_col, columns = visible_columns(self.selected_col, len(groups), width)
+
+        # Where the selected column lives: each volume has its own paths
+        if groups:
+            selected_group = groups[self.selected_col]
+            info = f"Pool: {selected_group.pool} | Snapshots: {selected_group.snapshots_dir}"
+        elif self.config.get("use_btrbk_conf") and not self.snapshot_manager.notice:
+            info = "Volumes from btrbk.conf"
+        else:
+            info = f"Pool: {self.config.get('btr_pool_dir')} | Snapshots: {self.config.get('snapshots_dir')}"
+        if columns < len(groups):
+            info = f"[columns {first_col + 1}-{first_col + columns} of {len(groups)}] {info}"
+        put(stdscr, 2, 2, info, curses.A_DIM)
+        if self.snapshot_manager.notice:
+            put(stdscr, 1, 2, f" {self.snapshot_manager.notice} ", curses.color_pair(4))
 
         if not groups:
             put_centered(stdscr, height // 2, "No snapshots found!", curses.color_pair(4) | curses.A_BOLD)
             put_centered(stdscr, height // 2 + 1, "S: check the paths | I: create snapshots", curses.A_DIM)
             return
 
-        self.clamp_selection(groups)
-
         # Calculate column positions dynamically
-        col_width = max(1, (width - 4) // len(groups))
+        col_width = max(1, (width - 4) // columns)
         text_width = max(1, col_width - 2)
         start_y = 4
         # Rows from start_y down to the line above the status bar; the row in
         # between is kept for the "more below" indicator
         visible = max(1, height - 4 - start_y - 1)
 
-        for col_idx, (prefix, snapshots) in enumerate(groups):
-            col_x = 2 + col_idx * col_width
-            header = f"{prefix.upper()} ({len(snapshots)})"
+        for col_idx, group in enumerate(groups[first_col:first_col + columns], first_col):
+            snapshots = group.snapshots
+            col_x = 2 + (col_idx - first_col) * col_width
+            header = f"{group.name.upper()} ({len(snapshots)})"
+            if group.label != group.name:  # several pools: say which one
+                header += f" {group.pool}"
             put(stdscr, start_y - 1, col_x, header[:text_width], curses.color_pair(2) | curses.A_BOLD)
 
             # Only the selected column scrolls, just enough to keep the cursor visible
@@ -911,6 +1146,8 @@ class TUIApp:
 
             value = self.config.get(key)
             value_str = ("Yes" if value else "No") if isinstance(value, bool) else str(value)
+            if key in PATH_SETTINGS and self.config.get("use_btrbk_conf"):
+                value_str += "  (only if btrbk.conf is not usable)"
             attr = curses.color_pair(1) if i == self.selected_row else 0
             put(stdscr, y, 4, f"{label}:", attr)
             put(stdscr, y + 1, 6, value_str, attr)
@@ -1134,14 +1371,19 @@ class TUIApp:
             return
 
         self.config.set(key, new_path)
+        # Whoever types a path wants it used
+        updated = f"Updated {key}"
+        if self.config.get("use_btrbk_conf"):
+            self.config.set("use_btrbk_conf", False)
+            updated += ", volumes no longer from btrbk.conf"
         self.invalidate_snapshots()
         if not self.config.save():
-            self.set_status(f"Updated {key} but could NOT save the config file", STATUS_LONG)
+            self.set_status(f"{updated} but could NOT save the config file", STATUS_LONG)
         elif os.path.isdir(new_path):
-            self.set_status(f"Updated {key}", STATUS_MEDIUM)
+            self.set_status(updated, STATUS_MEDIUM)
         else:
             # Warn if a directory path does not exist
-            self.set_status(f"Updated {key} (WARNING: path does not exist)", STATUS_LONG)
+            self.set_status(f"{updated} (WARNING: path does not exist)", STATUS_LONG)
 
     def toggle_setting(self, key: str):
         """Toggle a boolean setting and save."""
@@ -1149,6 +1391,7 @@ class TUIApp:
         if not isinstance(value, bool):
             return
         self.config.set(key, not value)
+        self.invalidate_snapshots()  # use_btrbk_conf changes what there is to show
         label = next(label for label, name in SETTINGS if name == key)
         state = "No" if value else "Yes"
         if self.config.save():
@@ -1220,7 +1463,7 @@ class TUIApp:
             self.set_status(f"Nothing purged (chain left intact): {err}", STATUS_RESULT)
             return
 
-        skipped = f" ({', '.join(plan.skipped)} skipped: not on the backup target)" if plan.skipped else ""
+        skipped = f" ({', '.join(plan.skipped)} skipped: nothing in common with the backup target)" if plan.skipped else ""
 
         if not plan.delete:
             self.set_status(f"No old snapshots to purge{skipped}", STATUS_LONG)
@@ -1243,13 +1486,14 @@ class TUIApp:
             self.set_status(f"Purged {deleted} old snapshots{skipped}{hooks}", STATUS_RESULT)
 
     def handle_clean_broken(self, stdscr):
-        if not self.confirm_dialog(stdscr, "Delete all .BROKEN subvolumes?"):
+        pools = self.snapshot_manager.pool_dirs()
+        if not self.confirm_dialog(stdscr, "\n".join(["Delete all .BROKEN subvolumes in these places?", *pools])):
             self.set_status("Clean cancelled")
             return
 
         self.show_busy(stdscr, "Cleaning .BROKEN subvolumes...")
         try:
-            deleted, failed = self.snapshot_manager.clean_broken_subvolumes()
+            deleted, failed = self.snapshot_manager.clean_broken_subvolumes(pools)
         except OSError as err:
             self.set_status(f"Error: cannot read pool directory: {err}", STATUS_LONG)
             return
@@ -1292,17 +1536,20 @@ class TUIApp:
 
     def handle_snapshot_selection(self, stdscr, groups):
         """Handle snapshot selection and restoration with dynamic columns."""
-        if not groups or not groups[self.selected_col][1]:
+        if not groups or not groups[self.selected_col].snapshots:
             return
 
-        # The subvolume to replace is the snapshot prefix, untouched:
-        # "@" -> @, "@home" -> @home, "@root" -> @root (never mistaken for "@")
-        subvol_name, snapshots = groups[self.selected_col]
-        snapshot = snapshots[self.selected_row]
+        group = groups[self.selected_col]
+        subvol_name, target = group.name, group.subvolume
+        snapshot = group.snapshots[self.selected_row]
+
+        blocker = restore_blocker(read_mountinfo(), os.path.realpath(target), os.path.realpath(group.snapshots_dir))
+        if blocker:
+            self.set_status(f"Cannot restore {subvol_name}: {blocker}", STATUS_RESULT)
+            return
 
         # The dialog names the path that will be touched: with a wrong pool in
         # the settings a new subvolume would be created instead of replaced
-        target = os.path.join(self.config.get("btr_pool_dir"), subvol_name)
         if os.path.exists(target):
             effect = f"Replaces {target} (the old one is kept as .BROKEN)"
         else:
@@ -1313,7 +1560,8 @@ class TUIApp:
 
         self.show_busy(stdscr, f"Restoring {subvol_name}...")
 
-        outcome, reason = self.snapshot_manager.restore_snapshot(snapshot, subvol_name)
+        outcome, reason = self.snapshot_manager.restore_snapshot(
+            os.path.join(group.snapshots_dir, snapshot), target)
         if outcome == "success":
             self.reboot_needed = True
             self.set_status(f"{subvol_name} restored! Press H to reboot when ready", STATUS_RESULT)
@@ -1379,10 +1627,10 @@ def print_purge_plan(config_file: Path | None) -> int:
         return 1
     if not plan.delete:
         print("Nothing to purge.")
-    for name in plan.delete:
-        print(f"would delete  {name}")
-    for prefix in plan.skipped:
-        print(f"skipped       {prefix} (no snapshot in common with the backup target)")
+    for path in plan.delete:
+        print(f"would delete  {path}")
+    for label in plan.skipped:
+        print(f"skipped       {label} (no snapshot in common with the backup target)")
     return 0
 
 

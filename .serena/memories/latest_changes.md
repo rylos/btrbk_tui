@@ -1,4 +1,15 @@
-# Latest Changes - BTRBK TUI v2.10
+# Latest Changes - BTRBK TUI v2.11
+
+## v2.11 - Every btrbk volume in one screen (2026-12-07, issue #3)
+
+- Volumes come from `btrbk -n list config --format=raw` (one shell-quoted line per source and target, `target_rsh` is the whole ssh command). btrbk is the parser: no second implementation of inheritance, `snapshot_name`, includes. **`-n` is required**: without it btrbk takes the lockfile and fails while a backup runs.
+- A malformed line is an error, never skipped: it could hide a target and let the purge delete a parent.
+- `use_btrbk_conf`: on without a config file, off for files that predate it. btrbk not usable -> paths from Settings plus a notice; the purge refuses instead of falling back.
+- Purge: all the targets of each subvolume (local ones too), the one furthest behind decides; no target, nothing shared, `raw` target or two targets on the same filesystem -> skipped.
+- Snapshots of subvolumes no longer in btrbk.conf stay visible (restorable, never purged) when their directory serves a single pool.
+- **Trap**: /proc/self/mountinfo follows a rename. After `home` -> `home.BROKEN.x`, /home shows `/home.BROKEN.x`, so v2.9's root/home check by mount never matched. `subvolume_kind` is now computed before the move, and compares the device too.
+- End-to-end with several volumes: loopback filesystems + a `btrbk` wrapper first in PATH that adds `-c test.conf`.
+- Issues: #1, #2 and #3 closed, #4 open waiting for the reporter.
 
 ## v2.10 - Hooks after the snapshots change (2026-10-26)
 
